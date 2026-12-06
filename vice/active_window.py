@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .runtime import actual_home_dir, host_argv, host_which, read_host_proc
+from .winplat import IS_WINDOWS
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +38,9 @@ _HOST_TOOLS = frozenset({"hyprctl", "swaymsg", "niri", "kdotool"})
 
 
 def _read_proc_comm(pid: int) -> str:
+    if IS_WINDOWS:
+        from .win_window import process_name
+        return process_name(pid)
     raw = read_host_proc(pid, "comm")
     return raw.decode(errors="replace").strip() if raw else ""
 
@@ -51,6 +55,9 @@ def read_steam_app_id(pid) -> Optional[str]:
     Returns None for anything unusable, so a caller falls back to matching on
     the process name exactly as before.
     """
+    if IS_WINDOWS:
+        # Another process's environment is not readable on Windows.
+        return None
     try:
         pid = int(pid or 0)
     except (TypeError, ValueError):
@@ -340,6 +347,13 @@ def list_candidate_windows() -> list[ActiveWindow]:
     KDE is included: kdotool can come back empty for a Proton game, which is
     an XWayland window the scan can still see (#152)."""
     adapter = _current_adapter()
+    if IS_WINDOWS:
+        from .win_window import list_candidate_windows as _win_candidates
+        try:
+            return _win_candidates()
+        except Exception as exc:
+            log.debug("candidate window scan raised: %s", exc)
+            return []
     if adapter is _get_active_window_kde:
         if not os.environ.get("DISPLAY"):
             return []
@@ -467,6 +481,13 @@ def _pointer_display_x11() -> Optional[str]:
 
 
 def pointer_display() -> Optional[str]:
+    if IS_WINDOWS:
+        from .win_window import pointer_display as _win_pointer
+        try:
+            return _win_pointer()
+        except Exception as exc:
+            log.debug("pointer display lookup raised: %s", exc)
+            return None
     """Name of the monitor the pointer is on, or None when it cannot be
     determined (unsupported compositor, missing tools)."""
     adapter = _current_adapter()
@@ -490,6 +511,8 @@ def pointer_display() -> Optional[str]:
 def pointer_display_supported() -> bool:
     """For the settings UI. Whether follow-the-pointer capture can work on the
     running session."""
+    if IS_WINDOWS:
+        return True
     adapter = _current_adapter()
     if adapter in (_get_active_window_hyprland, _get_active_window_sway):
         return True
@@ -505,7 +528,19 @@ def detection_tools_status() -> dict:
 
 # ─── compositor detection (one-shot at import time) ─────────────────────────
 
+def _get_active_window_windows() -> Optional[ActiveWindow]:
+    from .win_window import get_active_window as _win_active
+    return _win_active()
+
+
+def _active_window_geometry_windows() -> Optional[tuple[int, int]]:
+    from .win_window import window_size
+    return window_size()
+
+
 def _detect_compositor_adapter() -> Optional[Callable[[], Optional[ActiveWindow]]]:
+    if IS_WINDOWS:
+        return _get_active_window_windows
     desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return _get_active_window_hyprland
@@ -554,6 +589,7 @@ _GEOMETRY_ADAPTERS: dict = {
     _get_active_window_sway: _active_window_geometry_sway,
     _get_active_window_niri: _active_window_geometry_niri,
     _get_active_window_x11: _active_window_geometry_x11,
+    _get_active_window_windows: _active_window_geometry_windows,
 }
 
 
@@ -631,6 +667,7 @@ def adapter_name() -> str:
         _get_active_window_niri:     "niri",
         _get_active_window_kde:      "kde",
         _get_active_window_x11:      "x11",
+        _get_active_window_windows:  "windows",
     }.get(_current_adapter(), "none")
 
 

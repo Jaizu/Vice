@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import logging
-import fcntl
 import os
-import pwd
 import re
 import shutil
 import socket
@@ -13,6 +11,8 @@ import stat
 import subprocess
 import time
 from pathlib import Path
+
+from .winplat import IS_WINDOWS, pid_alive, process_cmdline, try_lock
 
 log = logging.getLogger("vice.runtime")
 RUNTIME_ENV_KEYS = (
@@ -46,6 +46,19 @@ def daemon_is_running(socket_file: Path, pid_file: Path) -> bool:
 
     # A status timeout says nothing about ownership. A listening Unix socket
     # can accept connections while its daemon is busy finalizing a clip.
+    if IS_WINDOWS:
+        # There the "socket" file holds the daemon's loopback TCP port.
+        try:
+            port = int(socket_file.read_text().strip())
+        except (OSError, ValueError):
+            return False
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            try:
+                probe.connect(("127.0.0.1", port))
+            except OSError:
+                return False
+            return True
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.2)
         try:
@@ -58,18 +71,17 @@ def daemon_is_running(socket_file: Path, pid_file: Path) -> bool:
 
 
 def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return pid_alive(pid)
 
 
 def _is_vice_daemon(pid: int) -> bool:
     """Whether *pid* is running `vice start`. The pid file survives a reboot
     when /tmp does, and the number then belongs to something else (#333)."""
+    if IS_WINDOWS:
+        argv = process_cmdline(pid)
+        if argv is None:
+            return False
+        return "start" in argv and "vice" in " ".join(argv).lower()
     try:
         args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except FileNotFoundError:
@@ -88,13 +100,11 @@ def claim_daemon_lock(socket_file: Path, timeout: float = 0.0):
     deadline = time.monotonic() + timeout
     try:
         while True:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if try_lock(handle):
                 return handle
-            except BlockingIOError as exc:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Vice is already starting or running.") from exc
-                time.sleep(0.05)
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Vice is already starting or running.")
+            time.sleep(0.05)
     except BaseException:
         handle.close()
         raise
@@ -102,7 +112,10 @@ def claim_daemon_lock(socket_file: Path, timeout: float = 0.0):
 
 def actual_home_dir() -> Path:
     """Return the current user's real home directory without trusting $HOME."""
+    if IS_WINDOWS:
+        return Path(os.environ.get("USERPROFILE") or os.path.expanduser("~"))
     try:
+        import pwd
         return Path(pwd.getpwuid(os.getuid()).pw_dir)
     except Exception:
         return Path(os.path.expanduser("~"))
@@ -186,6 +199,8 @@ def session_launch_env() -> dict[str, str]:
 
 
 def has_display() -> bool:
+    if IS_WINDOWS:
+        return True
     return bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
 
 
@@ -272,6 +287,8 @@ def recover_wayland_display() -> bool:
 
 def normalize_runtime_environment() -> None:
     """Repair common broken service env vars before Vice touches config or capture."""
+    if IS_WINDOWS:
+        return
     real_home = str(actual_home_dir())
     runtime_dir = f"/run/user/{os.getuid()}"
     log.debug("Runtime env before normalization: %s", runtime_env_snapshot())

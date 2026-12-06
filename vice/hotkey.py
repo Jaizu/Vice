@@ -31,10 +31,17 @@ import asyncio
 import logging
 from typing import Callable, Coroutine
 
-import evdev
-from evdev import InputDevice, categorize, ecodes
-
 from .config import MODIFIER_CANON, MODIFIER_KEYS, normalize_combo
+from .winplat import IS_WINDOWS
+
+if IS_WINDOWS:
+    # No /dev/input on Windows: keys come from a low-level keyboard hook,
+    # already translated to evdev names (see win_hotkey).
+    evdev = None
+    InputDevice = object  # type: ignore[assignment,misc]
+else:
+    import evdev
+    from evdev import InputDevice, categorize, ecodes
 
 log = logging.getLogger("vice.hotkey")
 
@@ -72,6 +79,7 @@ class HotkeyListener:
         # Optional: sees every key press and release (evdev name, down), for
         # the keyboard overlay. Repeats are not passed on.
         self.key_observer: Callable[[str, bool], None] | None = None
+        self._win_hook = None
 
     def on(self, key_name: str, callback: AsyncCallback) -> None:
         """
@@ -111,6 +119,9 @@ class HotkeyListener:
         restart.
         """
         self._running = True
+        if IS_WINDOWS:
+            await self._start_windows_hook()
+            return
         self._attach_new_keyboards(initial=True)
         if not self._listeners:
             log.warning(
@@ -122,8 +133,52 @@ class HotkeyListener:
             )
         self._supervisor = asyncio.create_task(self._supervise())
 
+    async def _start_windows_hook(self) -> None:
+        from .win_hotkey import KeyboardHook
+
+        loop = asyncio.get_running_loop()
+
+        def on_key(name: str, down: bool, repeat: bool) -> None:
+            # Hook thread: hand straight over to the event loop.
+            loop.call_soon_threadsafe(self._on_key, name, down, repeat)
+
+        self._win_hook = KeyboardHook(on_key)
+        try:
+            self._win_hook.start()
+        except OSError as exc:
+            log.error("Could not install the keyboard hook: %s", exc)
+            self._win_hook = None
+            self._set_available(False)
+            return
+        log.info("Listening for hotkeys through the Windows keyboard hook")
+        self._set_available(True)
+
+    def _on_key(self, key_name: str, down: bool, repeat: bool) -> None:
+        """One key event from the Windows hook, handled like an evdev one."""
+        if not self._running:
+            return
+        observer = self.key_observer
+        if observer is not None and not repeat:
+            try:
+                observer(key_name, down)
+            except Exception:
+                log.exception("Key observer raised")
+        if key_name in MODIFIER_KEYS:
+            canon = MODIFIER_CANON.get(key_name, key_name)
+            if down:
+                self._held_mods.add(canon)
+            else:
+                self._held_mods.discard(canon)
+            return
+        if down and not repeat:
+            asyncio.ensure_future(self._handle_press(self._combo_for(key_name)))
+
     async def stop(self) -> None:
         self._running = False
+        if self._win_hook is not None:
+            self._win_hook.stop()
+            self._win_hook = None
+            self._held_mods.clear()
         if self._supervisor:
             self._supervisor.cancel()
             self._supervisor = None
@@ -307,6 +362,8 @@ def _find_keyboards(skip_paths: set[str] | None = None) -> list[InputDevice]:
 
 def can_access_hotkeys() -> bool:
     """Return True when at least one keyboard input device is readable."""
+    if IS_WINDOWS:
+        return True
     keyboards = _find_keyboards()
     for dev in keyboards:
         _close_quietly(dev)
@@ -314,6 +371,9 @@ def can_access_hotkeys() -> bool:
 
 def list_available_keys() -> list[str]:
     """Return all KEY_* names evdev knows about (for documentation/config help)."""
+    if IS_WINDOWS:
+        from .win_hotkey import all_key_names
+        return all_key_names()
     names: set[str] = set()
     for value in ecodes.bytype[ecodes.EV_KEY].values():
         # A code with aliases maps to all of its names, as a tuple or a list

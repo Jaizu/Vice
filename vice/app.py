@@ -22,7 +22,6 @@ without a terminal (e.g. from the app launcher).
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
 import os
@@ -43,9 +42,12 @@ from .runtime import (VICE_FLATPAK_ID, actual_home_dir, claim_daemon_lock,
                       normalize_runtime_environment, systemd_unit_loaded)
 from .tray import WindowTrayController, request_window_activation
 
-SOCKET_FILE = Path("/tmp/vice/vice.sock")
-PID_FILE    = Path("/tmp/vice/vice.pid")
-APP_LOCK_FILE = Path("/tmp/vice/vice-app.pid")
+from .winplat import (IS_WINDOWS, RUNTIME_DIR, detached_popen_kwargs, no_window_kwargs, open_ipc_connection,
+                      open_with_system, try_lock)
+
+SOCKET_FILE = RUNTIME_DIR / "vice.sock"
+PID_FILE    = RUNTIME_DIR / "vice.pid"
+APP_LOCK_FILE = RUNTIME_DIR / "vice-app.pid"
 WINDOW_TITLE = "Vice"
 LOG_FILE = actual_home_dir() / ".local" / "share" / "vice" / "vice-app.log"
 DEBUG_LOG_FILE = actual_home_dir() / ".local" / "share" / "vice" / "vice-debug.log"
@@ -134,7 +136,7 @@ def _daemon_status(timeout: float = 1.0) -> dict | None:
         writer = None
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(str(SOCKET_FILE)),
+                open_ipc_connection(SOCKET_FILE),
                 timeout=timeout,
             )
             writer.write(b"status\n")
@@ -229,7 +231,8 @@ def _start_daemon() -> None:
             env=os.environ.copy(),
             stdout=stderr_fd,
             stderr=stderr_fd,
-            start_new_session=True,   # detach from our process group
+            # Detach from our process group / console.
+            **detached_popen_kwargs(),
         )
     except Exception as exc:
         log.error("Failed to start daemon: %s", exc)
@@ -245,7 +248,7 @@ def _stop_daemon() -> None:
     try:
         async def _send():
             reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(str(SOCKET_FILE)), timeout=2.0,
+                open_ipc_connection(SOCKET_FILE), timeout=2.0,
             )
             try:
                 writer.write(b"stop\n")
@@ -552,7 +555,9 @@ def _claim_app_lock() -> bool:
         log.warning("Could not open the single-window lock %s: %s", APP_LOCK_FILE, exc)
         return True
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not try_lock(handle):
+            handle.close()
+            return False
     except OSError:
         handle.close()
         return False
@@ -653,25 +658,25 @@ def main() -> None:
         log.info("Window closed")
     except ImportError:
         log.warning("pywebview not installed, falling back to browser")
-        subprocess.Popen(
-            ["xdg-open", server_url],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        open_with_system(server_url)
     except Exception as exc:
         log.error("pywebview crashed: %s", exc, exc_info=True)
         # Fall back to browser so the user isn't left with nothing
         log.warning("Falling back to browser")
-        subprocess.Popen(
-            ["xdg-open", server_url],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        open_with_system(server_url)
 
 
 def _show_error(message: str) -> None:
     """Show a visible error: a GTK dialog if possible, otherwise print."""
     log.error("UI error: %s", message)
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, message, "Vice Error", 0x10)
+            return
+        except Exception:
+            print(f"[vice-app] ERROR: {message}", file=sys.stderr)
+            return
     try:
         import gi
         gi.require_version("Gtk", "3.0")
@@ -992,15 +997,8 @@ def _run_webview(url: str) -> None:
 
         def open_url(self, url: str) -> None:
             """Open a URL in the system's default browser via xdg-open."""
-            import subprocess as _sp
-            try:
-                _sp.Popen(
-                    ["xdg-open", url],
-                    stdout=_sp.DEVNULL,
-                    stderr=_sp.DEVNULL,
-                )
-            except Exception as exc:
-                log.debug("Could not open %s in a browser: %s", url, exc)
+            if not open_with_system(url):
+                log.debug("Could not open %s in a browser", url)
 
         def log_debug(self, msg: str) -> None:
             """Forward a debug message from JS into the Python log."""

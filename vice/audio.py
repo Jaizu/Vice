@@ -211,7 +211,7 @@ def _wav_for(name: str, volume: float, pack: str = CLASSIC) -> bytes:
 # ── Playback ───────────────────────────────────────────────────────────────────
 
 # Stable temp paths so we never accumulate files
-_TMP_DIR = Path("/tmp/vice")
+from .winplat import RUNTIME_DIR as _TMP_DIR
 
 
 def _find_player() -> Optional[str]:

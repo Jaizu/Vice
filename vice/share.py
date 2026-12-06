@@ -682,6 +682,11 @@ async def _xdg_open(target: Path) -> None:
     kfmclient that no longer exists (#252). It also needs the session's
     search paths to find the file manager and start it (#283).
     """
+    from .winplat import IS_WINDOWS, open_with_system
+    if IS_WINDOWS:
+        if not await asyncio.to_thread(open_with_system, str(target)):
+            log.warning("Could not open %s", target)
+        return
     try:
         await asyncio.to_thread(load_user_systemd_env)
         env = await asyncio.to_thread(session_launch_env)

@@ -25,6 +25,7 @@ import re
 import shlex
 import shutil
 import signal
+import sys
 import subprocess
 import time
 import unicodedata
@@ -3287,6 +3288,11 @@ def create_recorder(cfg: Config) -> Recorder:
     Instantiate the best available recorder for this system.
     Respects cfg.recording.backend if not 'auto'.
     """
+    if sys.platform == "win32":
+        # Windows has one backend: Desktop Duplication into the GPU encoder.
+        from .win_recorder import WindowsRecorder
+        return WindowsRecorder(cfg)
+
     pref = cfg.recording.backend
     on_wayland = _is_wayland()
     on_x11 = _is_x11()

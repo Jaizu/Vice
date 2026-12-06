@@ -48,6 +48,8 @@ from .config import (
     save as save_config,
 )
 from .hotkey import HotkeyListener, can_access_hotkeys, list_available_keys
+from .winplat import (IS_WINDOWS, RUNTIME_DIR, add_signal_handlers, open_ipc_connection,
+                      open_with_system, start_ipc_server)
 from .keys import KeyRing, save_sidecar as save_key_sidecar
 from .media import cleanup_temp_files, probe_media
 from .overlay_host import KeyOverlayHost
@@ -152,8 +154,8 @@ def _truncated_process_match(entries, process: str) -> Optional[str]:
                 best_name, best_len = name, len(n)
     return best_name
 
-PID_FILE    = Path("/tmp/vice/vice.pid")
-SOCKET_FILE = Path("/tmp/vice/vice.sock")
+PID_FILE    = RUNTIME_DIR / "vice.pid"
+SOCKET_FILE = RUNTIME_DIR / "vice.sock"
 USER_BIN_DIR = actual_home_dir() / ".local" / "bin"
 INSTALL_VENV_DIR = actual_home_dir() / ".local" / "share" / "vice" / "venv"
 USER_DESKTOP_FILE = actual_home_dir() / ".local" / "share" / "applications" / "vice.desktop"
@@ -272,7 +274,7 @@ class ViceDaemon:
         return ""
 
     async def run(self) -> None:
-        Path("/tmp/vice").mkdir(parents=True, exist_ok=True)
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         out_dir = resolve_path(self.cfg.output.directory)
 
         # A capture process runs in its own session so its helper can be
@@ -315,9 +317,7 @@ class ViceDaemon:
 
         PID_FILE.write_text(str(os.getpid()))
 
-        server = await asyncio.start_unix_server(
-            self._handle_ipc, path=str(SOCKET_FILE)
-        )
+        server = await start_ipc_server(self._handle_ipc, SOCKET_FILE)
 
         async def _abort_startup() -> None:
             try:
@@ -462,8 +462,8 @@ class ViceDaemon:
 
         loop = asyncio.get_running_loop()
         stop_event = asyncio.Event()
-        loop.add_signal_handler(signal.SIGTERM, stop_event.set)
-        loop.add_signal_handler(signal.SIGINT,  stop_event.set)
+        self._stop_event = stop_event
+        add_signal_handlers(loop, stop_event.set)
 
         await stop_event.wait()
         await self._shutdown(server)
@@ -1918,7 +1918,13 @@ class ViceDaemon:
                     await writer.drain()
                 finally:
                     # A client closing early must not discard an accepted stop.
-                    os.kill(os.getpid(), signal.SIGTERM)
+                    # On Windows os.kill is TerminateProcess, so stop through
+                    # the event the signal handlers set instead.
+                    stop_event = getattr(self, "_stop_event", None)
+                    if IS_WINDOWS and stop_event is not None:
+                        stop_event.set()
+                    else:
+                        os.kill(os.getpid(), signal.SIGTERM)
                 return
             elif cmd == "status":
                 writer.write(json.dumps({
@@ -1957,7 +1963,7 @@ async def _ipc(command: str, timeout: float = 5.0) -> Optional[str]:
     writer = None
     try:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_unix_connection(str(SOCKET_FILE)), timeout=timeout,
+            open_ipc_connection(SOCKET_FILE), timeout=timeout,
         )
         writer.write(command.encode() + b"\n")
         await asyncio.wait_for(writer.drain(), timeout=timeout)
@@ -2353,10 +2359,7 @@ def _run_daemon(open_ui: bool) -> None:
         port = daemon.cfg.sharing.port
         from threading import Timer
         def _open():
-            subprocess.Popen(
-                ["xdg-open", f"http://localhost:{port}/"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            open_with_system(f"http://localhost:{port}/")
         Timer(1.5, _open).start()
 
     try:
@@ -2381,10 +2384,7 @@ def ui() -> None:
         url = f"http://localhost:{cfg.sharing.port}/"
         if not raw:
             click.echo("Daemon may not be running, opening default port anyway.")
-    subprocess.Popen(
-        ["xdg-open", url],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    open_with_system(url)
     click.echo(f"Opening {url}")
 
 
