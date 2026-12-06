@@ -29,7 +29,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 It checks for Python 3.11+ and ffmpeg (offering to install either with winget),
-installs Vice into `%LOCALAPPDATA%\Viceenv`, adds a Start Menu shortcut, and
+installs Vice into `%LOCALAPPDATA%\Vice\venv`, adds a Start Menu shortcut, and
 asks whether to start Vice at login and add `vice` to your PATH. No
 administrator rights needed. `vice uninstall` undoes all of it.
 
@@ -43,7 +43,7 @@ python -m venv .venv
 
 Press **F9** to save the last 20 seconds and double-tap it to start or stop a
 session. Clips go to `%USERPROFILE%\Videos\Vice`. Config lives in
-`%USERPROFILE%\.configice\config.toml`; `recording.encoder` takes `auto`
+`%USERPROFILE%\.config\vice\config.toml`; `recording.encoder` takes `auto`
 (H.264), `hevc`, `av1`, or an ffmpeg encoder name.
 
 Useful commands: `vice doctor` (checks the whole capture chain),
@@ -52,7 +52,7 @@ Useful commands: `vice doctor` (checks the whole capture chain),
 ## What else is ported
 
 - App window on Edge WebView2, native tray icon (Open / Quit) and single-window activation.
-- Discord Rich Presence over `\.\pipe\discord-ipc-N`.
+- Discord Rich Presence over `\\.\pipe\discord-ipc-N`.
 - Clipboard (links, screenshots, clip files for pasting into Discord).
 - Screenshots via the same Desktop Duplication source.
 - Monitor and microphone lists in Settings; follow-the-mouse picks the monitor under the pointer.
