@@ -49,7 +49,7 @@ from .config import (
 )
 from .hotkey import HotkeyListener, can_access_hotkeys, list_available_keys
 from .winplat import (IS_WINDOWS, RUNTIME_DIR, add_signal_handlers, open_ipc_connection,
-                      open_with_system, start_ipc_server)
+                      hide_child_consoles, open_with_system, start_ipc_server)
 from .keys import KeyRing, save_sidecar as save_key_sidecar
 from .media import cleanup_temp_files, probe_media
 from .overlay_host import KeyOverlayHost
@@ -112,7 +112,12 @@ def _needle_hits(needle: str, haystacks) -> bool:
         # SCP: Secret Laboratory's steam_app_700330 (#264).
         tail = re.compile(re.escape(needle) + r"(?!\d)")
         return any(tail.search(h) for h in haystacks)
-    return any(needle in h for h in haystacks)
+    # A needle has to start a word: "hades" still finds "hades2.exe", but
+    # "raft" no longer finds "solidcraft.exe" (a CAD app tagged as Raft).
+    # Windows makes this matter more, since every visible window there is a
+    # candidate when the focused one isn't a game.
+    head = re.compile(r"(?<![a-z0-9])" + re.escape(needle))
+    return any(needle in h and head.search(h) for h in haystacks)
 
 
 def _best_game_match(entries, haystacks) -> Optional[str]:
@@ -2349,6 +2354,7 @@ def start(debug: bool, open_ui: bool) -> None:
 
 
 def _run_daemon(open_ui: bool) -> None:
+    hide_child_consoles()
     try:
         daemon = ViceDaemon()
     except Exception:
@@ -2451,6 +2457,9 @@ def status() -> None:
 @cli.command()
 def doctor() -> None:
     """Print startup diagnostics for environment, install, and service issues."""
+    if IS_WINDOWS:
+        _doctor_windows()
+        return
     cfg_error = ""
     try:
         cfg = load_config()
@@ -2575,6 +2584,115 @@ def doctor() -> None:
         click.echo("  (no log output yet)")
 
 
+@cli.command()
+@click.argument("state", required=False, type=click.Choice(["on", "off", "status"]), default="status")
+def autostart(state: str) -> None:
+    """Start Vice at Windows login (on/off/status)."""
+    if not IS_WINDOWS:
+        click.echo("On Linux, enable the user service instead: systemctl --user enable --now vice.service")
+        return
+    from . import win_autostart
+    if state == "on":
+        click.echo(f"Vice will start at login: {win_autostart.enable()}")
+    elif state == "off":
+        click.echo("Removed from startup." if win_autostart.disable() else "Vice was not set to start at login.")
+    else:
+        cmd = win_autostart.current()
+        click.echo(f"Starts at login: {cmd}" if cmd else "Vice does not start at login. Run: vice autostart on")
+
+
+def _doctor_windows() -> None:
+    """doctor on Windows: the capture chain, audio, hotkeys and startup."""
+    import platform
+    from . import win_autostart
+    from .win_audio import loopback_available
+    from .win_recorder import available_encoders, choose_windows_encoder, ffmpeg_path, has_ddagrab
+
+    try:
+        cfg = load_config()
+        cfg_error = ""
+    except Exception as exc:
+        cfg, cfg_error = Config(), str(exc)
+    click.echo("Vice doctor (Windows)")
+    click.echo(f"Version         : {__version__}")
+    click.echo(f"Windows         : {platform.version()}")
+    click.echo(f"Python          : {sys.executable}")
+    click.echo(f"Config          : {CONFIG_PATH}{'  ERROR: ' + cfg_error if cfg_error else ''}")
+    click.echo(f"Clips           : {resolve_path(cfg.output.directory)}")
+    exe = ffmpeg_path()
+    click.echo(f"ffmpeg          : {exe or 'NOT FOUND (winget install Gyan.FFmpeg)'}")
+    if exe:
+        click.echo(f"ddagrab capture : {'yes' if has_ddagrab() else 'NO (needs ffmpeg 6.1+)'}")
+        gpu = sorted(e for e in available_encoders() if e.endswith(("_amf", "_nvenc", "_qsv")))
+        click.echo(f"GPU encoders    : {', '.join(gpu) or 'none'}")
+        click.echo(f"Will encode with: {choose_windows_encoder(cfg.recording.encoder)}")
+    ok, why = loopback_available()
+    if ok:
+        try:
+            import pyaudiowpatch as pyaudio
+            pa = pyaudio.PyAudio()
+            try:
+                dev = pa.get_default_wasapi_loopback()
+                click.echo(f"Desktop audio   : {dev['name']} ({int(dev['defaultSampleRate'])} Hz)")
+            finally:
+                pa.terminate()
+        except Exception as exc:
+            click.echo(f"Desktop audio   : ERROR {exc}")
+    else:
+        click.echo(f"Desktop audio   : {why}")
+    try:
+        import cairo  # noqa: F401
+        click.echo("Key overlay     : available")
+    except ImportError:
+        click.echo("Key overlay     : needs pycairo (pip install pycairo)")
+    click.echo(f"Hotkeys         : low-level keyboard hook, clip key {cfg.hotkeys.clip}")
+    click.echo(f"Start at login  : {win_autostart.current() or 'off (vice autostart on)'}")
+    running = asyncio.run(_ipc("status"))
+    click.echo(f"Daemon          : {'running' if running else 'not running'}")
+
+
+def _uninstall_windows(yes: bool) -> None:
+    """Windows has no package manager entry to hand off to: stop Vice, drop
+    the startup entry and shortcuts, and offer to remove config and clips.
+    The install folder itself can't be deleted by the Python running from
+    it, so a short-lived cmd removes it after this exits."""
+    from . import win_autostart
+
+    if SOCKET_FILE.exists():
+        click.echo("Stopping daemon…")
+        asyncio.run(_ipc("stop"))
+    if win_autostart.disable():
+        click.echo("  Removed Vice from startup.")
+    programs = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    for link in (programs / "Vice.lnk", Path.home() / "Desktop" / "Vice.lnk"):
+        if link.exists():
+            link.unlink()
+            click.echo(f"  Removed {link}.")
+    if CONFIG_DIR.exists() and (yes or click.confirm(f"Remove config directory {CONFIG_DIR}?", default=False)):
+        shutil.rmtree(CONFIG_DIR)
+        click.echo(f"  Removed {CONFIG_DIR}.")
+    try:
+        clips_dir = resolve_path(load_config().output.directory)
+    except Exception:
+        clips_dir = actual_home_dir() / "Videos" / "Vice"
+    if clips_dir.exists():
+        n = len(list(clips_dir.glob("*.mp4")))
+        if n and (yes or click.confirm(f"Delete {n} saved clip(s) in {clips_dir}?", default=False)):
+            shutil.rmtree(clips_dir)
+            click.echo(f"  Deleted {n} clip(s).")
+    install_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "Vice"
+    venv = Path(sys.prefix)
+    if venv.parent == install_dir and install_dir.exists():
+        subprocess.Popen(
+            ["cmd", "/c", f'timeout /t 3 /nobreak >nul & rmdir /s /q "{install_dir}"'],
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
+        )
+        click.echo(f"  {install_dir} will be removed in a few seconds.")
+    else:
+        click.echo(f"\nVice runs from {venv}; delete that folder to finish.")
+    click.echo("\nVice has been uninstalled.")
+
+
 @cli.command("config")
 def show_config() -> None:
     """Print the config file path and its contents."""
@@ -2646,6 +2764,10 @@ def clips() -> None:
 def uninstall(yes: bool) -> None:
     """Remove Vice cleanly, config, service, and optionally clips."""
     click.echo("Vice uninstaller\n")
+
+    if IS_WINDOWS:
+        _uninstall_windows(yes)
+        return
 
     if in_vice_flatpak():
         click.echo("Vice is installed as a Flatpak.")

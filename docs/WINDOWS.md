@@ -20,28 +20,51 @@ Windows backends.
 Measured on a Radeon RX 9070 XT at 2560×1440, 60 fps: about 0.3 % CPU for
 ffmpeg and 0.1 % for the daemon. Frames never leave the GPU.
 
-## Run it
+## Install
 
-Needs Python 3.11+ and ffmpeg 6.1 or newer (`ddagrab`).
+From a clone of the repository, in PowerShell:
 
 ```powershell
-winget install Gyan.FFmpeg
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+It checks for Python 3.11+ and ffmpeg (offering to install either with winget),
+installs Vice into `%LOCALAPPDATA%\Viceenv`, adds a Start Menu shortcut, and
+asks whether to start Vice at login and add `vice` to your PATH. No
+administrator rights needed. `vice uninstall` undoes all of it.
+
+For development, run from the clone instead:
+
+```powershell
 python -m venv .venv
-.venv\Scripts\pip install -e . PyAudioWPatch
-.venv\Scripts\python -m vice.main start
+.venv\Scripts\pip install -e .
+.venv\Scripts\python -m vice.app
 ```
 
 Press **F9** to save the last 20 seconds and double-tap it to start or stop a
-session. Clips go to `%USERPROFILE%\Videos\Vice`, and the UI is at
-http://127.0.0.1:8765/. Config lives in `%USERPROFILE%\.config\vice\config.toml`.
-`recording.encoder` takes `auto` (H.264), `hevc`, `av1`, or an ffmpeg encoder
-name.
+session. Clips go to `%USERPROFILE%\Videos\Vice`. Config lives in
+`%USERPROFILE%\.configice\config.toml`; `recording.encoder` takes `auto`
+(H.264), `hevc`, `av1`, or an ffmpeg encoder name.
+
+Useful commands: `vice doctor` (checks the whole capture chain),
+`vice autostart on|off`, `vice clip 30`, `vice stop`.
+
+## What else is ported
+
+- App window on Edge WebView2, native tray icon (Open / Quit) and single-window activation.
+- Discord Rich Presence over `\.\pipe\discord-ipc-N`.
+- Clipboard (links, screenshots, clip files for pasting into Discord).
+- Screenshots via the same Desktop Duplication source.
+- Monitor and microphone lists in Settings; follow-the-mouse picks the monitor under the pointer.
+- Keyboard overlay as a layered click-through window drawn with the same cairo code (needs pycairo).
+- No console windows flash up for ffmpeg/ffprobe when Vice runs in the background.
 
 ## Known limits
 
 - Exclusive-fullscreen games that Desktop Duplication can't see record black.
-  Borderless or modern flip-model fullscreen works.
+  Borderless or modern flip-model fullscreen works. The keyboard overlay can't
+  draw over exclusive fullscreen either.
 - While an elevated (administrator) window has focus, the keyboard hook gets
   no keys. Run Vice elevated for games that run elevated.
-- Not ported yet: Discord Rich Presence (named pipe), the tray icon, the
-  on-screen key overlay, window-only capture, the installer/autostart.
+- Not ported yet: window-only capture, Steam app ids for game names, and the
+  overlay's "missing pycairo" message in Settings (the web UI needs a rebuild).

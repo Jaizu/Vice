@@ -15,6 +15,8 @@ import struct
 import uuid
 from pathlib import Path
 
+from .winplat import IS_WINDOWS
+
 log = logging.getLogger(__name__)
 
 # Placeholder. Andrew creates a Discord application at
@@ -33,7 +35,22 @@ _DEFAULT_TIMEOUT = 2.0
 _MAX_FRAME_BYTES = 64 * 1024
 
 
+async def _open_windows_pipe(name: str):
+    """Connect to a named pipe and wrap it in asyncio streams, the same pair
+    open_unix_connection gives on Linux. Needs the Proactor loop, which is
+    Windows' default."""
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=_MAX_FRAME_BYTES * 2)
+    protocol = asyncio.StreamReaderProtocol(reader)
+    transport, _ = await loop.create_pipe_connection(lambda: protocol, name)
+    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+    return reader, writer
+
+
 def _socket_paths() -> list[Path]:
+    if IS_WINDOWS:
+        # Discord (stable, PTB, Canary, Vesktop) serves named pipes there.
+        return [Path(rf"\\.\pipe\discord-ipc-{n}") for n in range(10)]
     bases: list[Path] = []
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
@@ -95,12 +112,13 @@ class DiscordRPC:
             return False
         for path in _socket_paths():
             try:
-                if not path.exists():
-                    continue
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_unix_connection(str(path)),
-                    timeout=self.timeout,
-                )
+                if IS_WINDOWS:
+                    opener = _open_windows_pipe(str(path))
+                else:
+                    if not path.exists():
+                        continue
+                    opener = asyncio.open_unix_connection(str(path))
+                reader, writer = await asyncio.wait_for(opener, timeout=self.timeout)
                 self._reader, self._writer = reader, writer
                 await self._send(_OP_HANDSHAKE, {"v": 1, "client_id": self.client_id})
                 op, payload = await self._recv_response()

@@ -58,6 +58,7 @@ from .recorder import (IMAGE_EXTS, KEEP_ALL_STREAMS, _available_encoders,
                        slugify_clip_name)
 from .config import DISCORD_SIZE_CHOICES
 from .runtime import actual_home_dir, load_user_systemd_env, resolve_path, session_launch_env
+from .winplat import IS_WINDOWS
 
 log = logging.getLogger("vice.share")
 
@@ -458,6 +459,9 @@ async def copy_image_to_clipboard(path: Path) -> tuple[bool, str]:
     mime = _IMAGE_MIME.get(path.suffix.lower())
     if not mime:
         return False, f"{path.suffix} is not an image format Vice can copy."
+    if IS_WINDOWS:
+        from .win_clipboard import copy_image
+        return await asyncio.to_thread(copy_image, path)
     if shutil.which("wl-copy"):
         cmd = ["wl-copy", "--type", mime]
     elif shutil.which("xclip"):
@@ -682,7 +686,7 @@ async def _xdg_open(target: Path) -> None:
     kfmclient that no longer exists (#252). It also needs the session's
     search paths to find the file manager and start it (#283).
     """
-    from .winplat import IS_WINDOWS, open_with_system
+    from .winplat import open_with_system
     if IS_WINDOWS:
         if not await asyncio.to_thread(open_with_system, str(target)):
             log.warning("Could not open %s", target)
@@ -2372,6 +2376,11 @@ class ShareServer:
                 return web.json_response(
                     {"ok": False, "error": "Could not build a Discord-sized copy"})
             path = copy_path
+
+        if IS_WINDOWS:
+            from .win_clipboard import copy_file
+            ok, error = await asyncio.to_thread(copy_file, path)
+            return web.json_response({"ok": True} if ok else {"ok": False, "error": error})
 
         uri = path.resolve().as_uri()
         # Chromium and Electron read pasted files from text/uri-list. Both

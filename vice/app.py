@@ -43,7 +43,7 @@ from .runtime import (VICE_FLATPAK_ID, actual_home_dir, claim_daemon_lock,
 from .tray import WindowTrayController, request_window_activation
 
 from .winplat import (IS_WINDOWS, RUNTIME_DIR, detached_popen_kwargs, no_window_kwargs, open_ipc_connection,
-                      open_with_system, try_lock)
+                      hide_child_consoles, open_with_system, try_lock)
 
 SOCKET_FILE = RUNTIME_DIR / "vice.sock"
 PID_FILE    = RUNTIME_DIR / "vice.pid"
@@ -583,7 +583,7 @@ def _raise_existing_window() -> bool:
         log.info("Asked the existing Vice process to restore its window")
         return True
 
-    if not shutil.which("wmctrl"):
+    if IS_WINDOWS or not shutil.which("wmctrl"):
         log.info("wmctrl is not installed, so the existing Vice window cannot be raised")
         return False
     try:
@@ -601,6 +601,7 @@ def _raise_existing_window() -> bool:
 
 def main() -> None:
     global DEBUG_MODE
+    hide_child_consoles()
     debug = "--debug" in sys.argv[1:]
     DEBUG_MODE = debug
 
@@ -1017,6 +1018,9 @@ def _run_webview(url: str) -> None:
             it here. Every attempt is logged at DEBUG level; enable --debug
             to capture the trace in ~/.local/share/vice/vice-debug.log.
             """
+            if IS_WINDOWS:
+                from .win_clipboard import copy_text
+                return copy_text(text)
             import subprocess as _sp
             payload = (text or "").encode("utf-8")
             preview = (text or "")[:80].replace("\n", "\\n")
@@ -1097,6 +1101,14 @@ def _run_webview(url: str) -> None:
         os.environ.setdefault("WEBKIT_DISABLE_SANDBOX", "1")
         os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
         os.environ.setdefault("GDK_BACKEND", "x11")
+
+    if IS_WINDOWS:
+        # pywebview's Windows default is Edge WebView2 (Chromium), which is
+        # GPU-accelerated and ships with Windows 11.
+        log.info("Using Edge WebView2 backend")
+        _start_webview_with_fallback(webview, "edgechromium", _enable_gtk_workarounds)
+        log.info("Window closed")
+        return
 
     try:
         import PyQt6.QtWebEngineWidgets  # noqa: F401, probe

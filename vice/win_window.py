@@ -122,3 +122,27 @@ def pointer_display() -> Optional[str]:
         return str(_monitor_handles().index(int(hmon)))
     except ValueError:
         return None
+
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD), ("szDevice", wintypes.WCHAR * 32)]
+
+
+_user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(_MONITORINFOEXW))
+
+
+def list_monitors() -> list[dict]:
+    """Monitors as the settings UI lists displays: id is ddagrab's
+    output_idx, as a string."""
+    out = []
+    for idx, hmon in enumerate(_monitor_handles()):
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if not _user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            continue
+        r = info.rcMonitor
+        primary = bool(info.dwFlags & 1)
+        label = f"Display {idx + 1} ({r.right - r.left}x{r.bottom - r.top}{', primary' if primary else ''})"
+        out.append({"id": str(idx), "label": label})
+    return out

@@ -852,6 +852,9 @@ def resolve_display_backend(preferred: str = "auto") -> str:
 
 
 def list_display_options(preferred: str = "auto") -> dict:
+    if sys.platform == "win32":
+        from .win_window import list_monitors
+        return {"backend": "ffmpeg-ddagrab", "displays": list_monitors(), "warning": None}
     backend = resolve_display_backend(preferred)
     warning = None
     if backend == "wf-recorder":
@@ -906,6 +909,13 @@ def list_gsr_audio_sources() -> dict:
         {"id": "default_output", "label": "Default output", "kind": "monitor"},
         {"id": "default_input", "label": "Default input", "kind": "input"},
     ]
+    if sys.platform == "win32":
+        # Desktop audio is always the default output's loopback there; the
+        # microphones are whatever DirectShow lists.
+        from .win_recorder import list_dshow_audio_devices
+        sources += [{"id": f"device:{name}", "label": f"Device: {name}", "kind": "input"}
+                    for name in list_dshow_audio_devices()]
+        return {"sources": sources, "warning": None}
     warning = None
     prefix = _gsr_prefix()
     if prefix is None:
@@ -2191,6 +2201,10 @@ async def capture_screenshot(
     one holding the replay buffer, which is why nothing here touches the
     recorder's state.
     """
+    if sys.platform == "win32":
+        from .win_recorder import capture_screenshot_windows
+        return await capture_screenshot_windows(out_path, rc, override, timeout)
+
     prefix = _gsr_prefix()
     if prefix is None:
         raise RuntimeError("gpu-screen-recorder is not installed, so screenshots cannot be taken.")

@@ -15,6 +15,8 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from .winplat import IS_WINDOWS
+
 
 class _ActivationServer:
     """Receive requests from later ``vice-app`` launches to show the window."""
@@ -36,9 +38,16 @@ class _ActivationServer:
         self._socket_path.parent.mkdir(parents=True, exist_ok=True)
         self._socket_path.unlink(missing_ok=True)
 
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(self._socket_path))
-        os.chmod(self._socket_path, 0o600)
+        if IS_WINDOWS:
+            # No Unix sockets there: listen on loopback and leave the port
+            # where the socket would have been.
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.bind(("127.0.0.1", 0))
+            self._socket_path.write_text(str(server.getsockname()[1]), encoding="ascii")
+        else:
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(self._socket_path))
+            os.chmod(self._socket_path, 0o600)
         server.listen(4)
         server.settimeout(0.5)
         self._socket = server
@@ -85,6 +94,14 @@ class _ActivationServer:
 
 def request_window_activation(socket_path: Path, timeout: float = 0.75) -> bool:
     """Ask an existing Vice GUI process to restore its window."""
+    if IS_WINDOWS:
+        try:
+            port = int(socket_path.read_text(encoding="ascii").strip())
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+                sock.sendall(b"show\n")
+            return True
+        except (OSError, ValueError):
+            return False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout)
@@ -128,6 +145,7 @@ class WindowTrayController:
         self._quit_label = "Quit Vice"
         self._quitting = False
         self._closed = False
+        self._win_tray: Any = None
 
     def start(self) -> None:
         """Attach public pywebview lifecycle hooks and start activation IPC."""
@@ -149,6 +167,12 @@ class WindowTrayController:
 
     def _clear_tray(self) -> None:
         """Drop tray objects when the native backend changes or closes."""
+        if self._win_tray is not None:
+            try:
+                self._win_tray.stop()
+            except Exception as exc:
+                self._log.debug("Windows tray did not stop cleanly: %s", exc)
+            self._win_tray = None
         if self._tray is not None:
             try:
                 self._tray.hide()
@@ -165,8 +189,27 @@ class WindowTrayController:
         self._quit_action = None
         self._activated = None
 
+    def _install_windows_tray(self) -> None:
+        """Native Shell_NotifyIcon tray, for the WebView2 window."""
+        if self._win_tray is not None:
+            return
+        from .win_tray import WindowsTray
+
+        png = next((p.with_suffix(".png") for p in self._icon_paths
+                    if p.with_suffix(".png").exists()), None)
+        tray = WindowsTray(png, on_open=self.show_window, on_quit=self.quit)
+        tray.open_label = self._open_label
+        tray.quit_label = self._quit_label
+        if tray.start():
+            self._win_tray = tray
+            self._tray_available = True
+            self._log.info("Vice system tray icon enabled")
+
     def _before_show(self) -> None:
         """Install the Qt tray once ``window.native`` is publicly available."""
+        if IS_WINDOWS:
+            self._install_windows_tray()
+            return
         try:
             from qtpy import QtCore
             from qtpy.QtGui import QIcon
@@ -327,6 +370,9 @@ class WindowTrayController:
             self._open_label = str(open_label)
         if quit_label:
             self._quit_label = str(quit_label)
+        if self._win_tray is not None:
+            self._win_tray.open_label = self._open_label
+            self._win_tray.quit_label = self._quit_label
         if self._dispatcher is not None:
             try:
                 self._dispatcher.labels_requested.emit(self._open_label, self._quit_label)
@@ -355,4 +401,5 @@ class WindowTrayController:
         if self._dispatcher is not None:
             self._dispatcher.close_requested.emit()
         else:
+            self._clear_tray()
             self._close_window()

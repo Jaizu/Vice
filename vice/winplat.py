@@ -165,3 +165,63 @@ def add_signal_handlers(loop: asyncio.AbstractEventLoop, callback: Callable[[], 
         signal.signal(signal.SIGBREAK, lambda *_: loop.call_soon_threadsafe(callback))
     except (AttributeError, ValueError):
         pass
+
+
+# ── Console windows ─────────────────────────────────────────────────────────
+
+_no_console_installed = False
+
+
+def hide_child_consoles() -> None:
+    """Stop every console program Vice starts from opening a window.
+
+    The daemon and the app window run without a console of their own, and
+    Windows then gives each console child (ffmpeg, ffprobe, ffplay,
+    PowerShell) a fresh, visible one: a black window flashing up on every
+    clip. asyncio's subprocesses are subprocess.Popen underneath, so one
+    default covers them all. A caller that passes creationflags keeps them.
+    """
+    global _no_console_installed
+    if not IS_WINDOWS or _no_console_installed:
+        return
+    _no_console_installed = True
+    ensure_ffmpeg_on_path()
+    original_init = subprocess.Popen.__init__
+
+    def __init__(self, *args, **kwargs):
+        flags = kwargs.get("creationflags", 0) or 0
+        if not flags & (subprocess.CREATE_NEW_CONSOLE | subprocess.DETACHED_PROCESS):
+            kwargs["creationflags"] = flags | subprocess.CREATE_NO_WINDOW
+        original_init(self, *args, **kwargs)
+
+    subprocess.Popen.__init__ = __init__  # type: ignore[method-assign]
+
+
+# ── ffmpeg discovery ────────────────────────────────────────────────────────
+
+def ensure_ffmpeg_on_path() -> Optional[str]:
+    """Make sure `ffmpeg` resolves for every subprocess Vice starts.
+
+    winget adds ffmpeg to the user's PATH, but only processes started after a
+    fresh login see it, and a daemon launched at startup from the Run key
+    can come up before that. Look in the usual install places and put the
+    first hit on this process's PATH. Returns ffmpeg's folder, or None.
+    """
+    import shutil
+
+    found = shutil.which("ffmpeg")
+    if found or not IS_WINDOWS:
+        return str(Path(found).parent) if found else None
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    candidates = []
+    for pattern in ("Microsoft/WinGet/Packages/Gyan.FFmpeg*/*/bin",
+                    "Microsoft/WinGet/Packages/BtbN.FFmpeg*/*/bin",
+                    "Microsoft/WinGet/Links"):
+        candidates += sorted(local.glob(pattern), reverse=True)
+    candidates += [Path(r"C:\ffmpeg\bin"), Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ffmpeg" / "bin",
+                   Path(os.environ.get("ChocolateyInstall", r"C:\ProgramData\chocolatey")) / "bin"]
+    for folder in candidates:
+        if (folder / "ffmpeg.exe").exists():
+            os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
+            return str(folder)
+    return None

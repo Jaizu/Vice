@@ -21,14 +21,19 @@ from .runtime import has_display, in_vice_flatpak
 log = logging.getLogger(__name__)
 
 # Reasons the overlay cannot run that a restart will not fix.
-PERMANENT = {"no-layer-shell", "no-gtk"}
+PERMANENT = {"no-layer-shell", "no-gtk", "no-cairo"}
+
+if sys.platform == "win32":
+    _DEFAULT_COMMAND = [sys.executable, "-m", "vice.win_key_overlay"]
+else:
+    _DEFAULT_COMMAND = [sys.executable, "-m", "vice.key_overlay"]
 
 
 class KeyOverlayHost:
     def __init__(self, on_moved: Callable[[int, int], None],
                  on_state: Callable[[], None],
                  command: Optional[list[str]] = None) -> None:
-        self._command = command or [sys.executable, "-m", "vice.key_overlay"]
+        self._command = command or list(_DEFAULT_COMMAND)
         self._on_moved = on_moved
         self._on_state = on_state
         self._proc: Optional[asyncio.subprocess.Process] = None

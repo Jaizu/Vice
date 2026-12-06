@@ -40,7 +40,7 @@ from .recorder import (
     _trim_to_last_n_seconds,
 )
 from .win_audio import RATE, LoopbackPump, loopback_available
-from .winplat import RUNTIME_DIR, no_window_kwargs
+from .winplat import RUNTIME_DIR, ensure_ffmpeg_on_path, no_window_kwargs
 
 log = logging.getLogger("vice.win_recorder")
 
@@ -55,7 +55,7 @@ _HW_ENCODERS = {
 
 
 def ffmpeg_path() -> Optional[str]:
-    return shutil.which("ffmpeg")
+    return shutil.which("ffmpeg") or (ensure_ffmpeg_on_path() and shutil.which("ffmpeg"))
 
 
 def _ffmpeg_text(*args: str, timeout: float = 10.0) -> str:
@@ -176,6 +176,8 @@ def _microphone_device(source: str) -> Optional[str]:
     devices = list_dshow_audio_devices()
     if not devices:
         return None
+    if source and source.startswith("device:"):
+        source = source.split(":", 1)[1]
     if source and source not in ("default", "default_input"):
         for name in devices:
             if source.lower() in name.lower():
@@ -590,3 +592,28 @@ async def _stop_ffmpeg(proc: asyncio.subprocess.Process, pcm: bool, timeout: flo
             proc.kill()
         except ProcessLookupError:
             pass
+
+
+async def capture_screenshot_windows(out_path: Path, rc, override: Optional[str] = None,
+                                     timeout: float = 20.0) -> Path:
+    """One still of the captured monitor, through the same Desktop
+    Duplication source as the replay buffer. A second duplication session
+    alongside the recording one is fine; Windows allows several."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    idx = _display_index(override or rc.display)
+    cmd = [ffmpeg_path() or "ffmpeg", "-hide_banner", "-loglevel", "error",
+           "-filter_complex", f"ddagrab=output_idx={idx}:framerate=10,hwdownload,format=bgra[v]",
+           "-map", "[v]", "-frames:v", "1", "-y", str(out_path)]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, **no_window_kwargs(),
+    )
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise RuntimeError("ffmpeg did not return a screenshot in time.")
+    if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+        out_path.unlink(missing_ok=True)
+        detail = err.decode(errors="replace").strip()[-300:]
+        raise RuntimeError(f"ffmpeg could not take a screenshot: {detail or 'no image written'}")
+    return out_path
